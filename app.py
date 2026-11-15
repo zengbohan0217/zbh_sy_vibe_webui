@@ -229,7 +229,7 @@ def validate_token_limits(data):
 def persist_job(job, key):
     if job.get("delivery_path"):
         try:
-            job["delivery_records_path"] = save_run_records(job["delivery_path"], job, key)
+            job["delivery_records_path"] = save_run_records(job["delivery_path"], job, key, LOCAL / "images" / job["id"])
             job.pop("delivery_error", None)
         except (OSError, ValueError) as error:
             job["delivery_error"] = redact(str(error), key)
@@ -240,7 +240,7 @@ def sync_delivery_records(destination, workspace, key):
     count = 0
     for job in JOBS.values():
         if job["workspace"] == workspace and job.get("finished_at", True) and job["status"] not in {"queued", "running", "stopping"}:
-            save_run_records(destination, job, key)
+            save_run_records(destination, job, key, LOCAL / "images" / job["id"])
             job["delivery_path"] = destination
             job["delivery_records_path"] = str(Path(destination) / "agent_runs" / job["id"])
             job.pop("delivery_error", None)
@@ -656,6 +656,7 @@ def run_job(job, key):
                                  developer_role=job.get("developer_role", "system"),
                                  idle_timeout=job.get("stream_idle_timeout_seconds", 900),
                                  max_images=lambda: job.get("max_context_images", 6),
+                                 image_dir=LOCAL / "images" / job["id"],
                                  on_request=lambda event: append_event(job, event, key))
         with LOCK:
             BRIDGES[job["id"]] = bridge

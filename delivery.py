@@ -8,6 +8,8 @@ import stat
 import tempfile
 from datetime import datetime, timezone
 
+import trajectory
+
 EXCLUDED_DIRS = {".git", ".local", ".local-test", ".codebuddy", ".codex", "node_modules", "vendor",
                  "__pycache__", ".venv", "venv", ".cache", "dist", "build", "delivery"}
 EXCLUDED_NAMES = {".DS_Store", "auth.json", "credentials.json", "id_rsa", "id_ed25519",
@@ -84,7 +86,7 @@ def write_json(path, value):
             temporary.unlink()
 
 
-def save_run_records(destination, job, key=""):
+def save_run_records(destination, job, key="", image_dir=None):
     destination = local_path(destination, "delivery 保存目录").resolve()
     run_id = str(job["id"])
     if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
@@ -102,6 +104,11 @@ def save_run_records(destination, job, key=""):
     write_json(folder / "result.json", {k: safe.get(k) for k in
         ("status", "exit_code", "started_at", "finished_at", "last_event_at", "thread_id", "error", "error_code",
          "stop_reason", "queue_reason", "cleanup_error", "events_truncated")})
+    record = trajectory.build(safe, Path(image_dir) if image_dir else None)
+    folder.mkdir(parents=True, exist_ok=True)
+    temporary = folder / "trajectory.jsonl.tmp"
+    temporary.write_text(trajectory.dumps(record), encoding="utf-8")
+    os.replace(temporary, folder / "trajectory.jsonl")
     if safe.get("context_summary"):
         write_json(folder / "context_summary.json", {"text": safe["context_summary"],
                                                     "source_thread": safe.get("resume_id"), "run_id": run_id})

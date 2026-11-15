@@ -44,6 +44,119 @@ def is_image(part):
     return isinstance(part, dict) and part.get("type") == "input_image"
 
 
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def message_text(item: Any) -> str:
+    content = item.get("content") if isinstance(item, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+def system_prompt_of(body: dict[str, Any]) -> str:
+    """Responses 请求把系统提示放在 instructions，或放在 input 开头连续的 developer/system 消息里。"""
+    parts = [body["instructions"]] if isinstance(body.get("instructions"), str) and body["instructions"] else []
+    items = body.get("input")
+    if isinstance(items, list):
+        for item in items:
+            if not (isinstance(item, dict) and item.get("role") in {"developer", "system"}):
+                break
+            parts.append(message_text(item))
+    return "\n\n".join(part for part in parts if part)
+
+
+def image_size(raw: bytes) -> dict[str, int]:
+    """读 PNG 或 JPEG 头里的像素尺寸；其他格式返回空。"""
+    if raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) >= 24:
+        return {"width": int.from_bytes(raw[16:20], "big"), "height": int.from_bytes(raw[20:24], "big")}
+    if raw[:2] == b"\xff\xd8":
+        index = 2
+        while index + 9 < len(raw):
+            if raw[index] != 0xFF:
+                index += 1
+                continue
+            marker = raw[index + 1]
+            if marker in {0xD8, 0x01} or 0xD0 <= marker <= 0xD7:
+                index += 2
+                continue
+            length = int.from_bytes(raw[index + 2:index + 4], "big")
+            if 0xC0 <= marker <= 0xCF and marker not in {0xC4, 0xC8, 0xCC}:
+                return {"height": int.from_bytes(raw[index + 5:index + 7], "big"),
+                        "width": int.from_bytes(raw[index + 7:index + 9], "big")}
+            index += 2 + max(length, 2)
+    return {}
+
+
+def compact_output(items: list[Any]) -> list[dict[str, Any]]:
+    """响应里的助手输出：文本、推理摘要、工具调用（含参数）。"""
+    result: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "message":
+            result.append({"type": "message", "role": item.get("role", "assistant"), "text": message_text(
+                {"content": [dict(p, text=p.get("text", "")) for p in item.get("content", []) if isinstance(p, dict)]})})
+        elif kind == "reasoning":
+            summary = item.get("summary") if isinstance(item.get("summary"), list) else []
+            result.append({"type": "reasoning", "text": "\n".join(str(p.get("text", "")) for p in summary if isinstance(p, dict)).strip()})
+        elif kind in {"function_call", "custom_tool_call"}:
+            entry = {"type": kind, "call_id": item.get("call_id") or item.get("id"), "name": item.get("name")}
+            if item.get("namespace"):
+                entry["namespace"] = item["namespace"]
+            entry["arguments" if kind == "function_call" else "input"] = item.get("arguments" if kind == "function_call" else "input")
+            result.append(entry)
+        else:
+            result.append({"type": str(kind), "raw": item})
+    return result
+
+
+def convert_tools(tools: Any) -> list[dict[str, Any]]:
+    """把 Responses 的工具定义整理成 Chat Completions 风格 {type:function, function:{name,description,parameters}}。
+    namespace 展开为独立函数并记下命名空间；自由格式工具和内置工具保留原始定义，保证每个可被调用的名字都有定义。"""
+    result: list[dict[str, Any]] = []
+
+    def add(tool: Any, namespace: str = ""):
+        if not isinstance(tool, dict):
+            return
+        kind = tool.get("type")
+        if kind == "namespace":
+            for nested in tool.get("tools") or []:
+                add(nested, str(tool.get("name") or namespace))
+            return
+        if kind == "function" and tool.get("name"):
+            function = {"name": tool["name"], "description": tool.get("description", ""),
+                        "parameters": tool.get("parameters") or {"type": "object", "properties": {}}}
+            if "strict" in tool:
+                function["strict"] = tool["strict"]
+            entry: dict[str, Any] = {"type": "function", "function": function}
+        elif kind == "custom" and tool.get("name"):
+            entry = {"type": "function", "function": {
+                "name": tool["name"], "description": tool.get("description", ""),
+                "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}},
+                "x_responses_tool": tool}
+        else:
+            name = str(tool.get("name") or kind or "unknown")
+            entry = {"type": "function", "function": {"name": name, "description": str(tool.get("description", "")),
+                                                      "parameters": {"type": "object", "properties": {}}},
+                     "x_responses_tool": tool}
+        if namespace:
+            entry["namespace"] = namespace
+        result.append(entry)
+
+    for tool in tools if isinstance(tools, list) else []:
+        add(tool)
+    return result
+
+
 MAX_INCOMING_BYTES = 512 * 1024 * 1024
 SIPS = "/usr/bin/sips"
 SHRINK_MIN_BYTES = 300 * 1024
@@ -183,9 +296,11 @@ class NoRedirect(HTTPRedirectHandler):
 class ResponsesBridge:
     def __init__(self, base_url, api_key, max_output_tokens=65536, developer_role="system", on_request=None,
                  idle_timeout: float = 900, heartbeat_seconds: float = 15, relocate_images=True,
-                 max_images: "int | Callable[[], int]" = 6):
+                 max_images: "int | Callable[[], int]" = 6, image_dir=None):
         self.relocate_images = relocate_images
         self.max_images = max_images
+        self.image_dir = image_dir
+        self.seen_items = set()
         self.image_cache = {}
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -198,6 +313,8 @@ class ResponsesBridge:
         self.connections_lock = threading.Lock()
         self.responses = set()
         self.readers = set()
+        self.sequence = 0
+        self.seen_context = set()
         self.token = secrets.token_urlsafe(32)
         self.opener = build_opener(NoRedirect)
         bridge = self
@@ -236,6 +353,8 @@ class ResponsesBridge:
                         return self.error(400, "模型请求必须为 JSON 对象。")
                     if bridge.developer_role == "system":
                         body = normalize_roles(body)
+                    seq, context = bridge.describe(body)
+                    bridge.capture(body, seq)
                     image_stats = {"moved_images": 0, "dropped_images": 0, "incoming_bytes": length}
                     body, image_stats["dropped_reasoning"] = strip_unsigned_reasoning(body)
                     if bridge.relocate_images:
@@ -247,11 +366,17 @@ class ResponsesBridge:
                     if self.path == "/v1/responses":
                         body["max_output_tokens"] = bridge.max_output_tokens
                     if bridge.on_request:
-                        bridge.on_request({"type": "provider.request", "path": self.path, **image_stats,
+                        compact = ("Summarize the coding session for continuation." in json.dumps(body.get("input", ""), ensure_ascii=False))
+                        bridge.on_request({"type": "provider.request", "seq": seq, "time": now_ms(), "path": self.path,
+                            "model": body.get("model"), "kind": "compact" if compact or self.path.endswith("/compact") else "loop",
+                            "thinking_effort": (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None,
+                            "tool_choice": body.get("tool_choice") if isinstance(body.get("tool_choice"), str) else None,
+                            **context, **image_stats,
                             "max_output_tokens": body.get("max_output_tokens"),
                             "input_items": len(body.get("input", [])) if isinstance(body.get("input"), list) else 1,
                             "request_bytes": len(json.dumps(body, ensure_ascii=False).encode()),
-                            "auto_compact_request": "Summarize the coding session for continuation." in json.dumps(body.get("input", ""), ensure_ascii=False)})
+                            "auto_compact_request": compact})
+                    sent_at = time.monotonic()
                     headers = {"Authorization": "Bearer " + bridge.api_key, "Content-Type": "application/json",
                                "Accept": self.headers.get("Accept", "application/json"),
                                "User-Agent": self.headers.get("User-Agent", "codex-local-studio/0.1.0")}
@@ -277,7 +402,7 @@ class ResponsesBridge:
                             response_started = True
                             self.close_connection = True
                             if "text/event-stream" in content_type and response.code == 200:
-                                bridge.stream_response(response, self.wfile)
+                                bridge.stream_response(response, self.wfile, seq, sent_at)
                             else:
                                 while not bridge.cancelled.is_set():
                                     chunk = response.read1(65536)
@@ -285,7 +410,7 @@ class ResponsesBridge:
                                         break
                                     self.wfile.write(chunk)
                                     self.wfile.flush()
-                            bridge.report({"type": "provider.response", "http_status": response.code})
+                            bridge.report({"type": "provider.response", "seq": seq, "time": now_ms(), "http_status": response.code})
                     finally:
                         with bridge.connections_lock:
                             bridge.responses.discard(response)
@@ -307,7 +432,111 @@ class ResponsesBridge:
         if self.on_request:
             self.on_request(event)
 
-    def stream_response(self, response, output):
+    def save_image(self, url: str) -> dict[str, Any]:
+        """把模型实际会看到的图片（缩放后）落盘，返回引用。base64 不进事件，避免每次写盘都重写大文件。"""
+        sent = shrink_image_url(url, self.image_cache)
+        header, _, data = sent.partition(",")
+        raw = base64.b64decode(data, validate=False)
+        mime = header[5:].split(";", 1)[0] or "application/octet-stream"
+        name = hashlib.sha256(raw).hexdigest() + "." + (mime.split("/")[-1].replace("jpeg", "jpg") or "bin")
+        if self.image_dir:
+            os.makedirs(self.image_dir, exist_ok=True)
+            path = os.path.join(self.image_dir, name)
+            if not os.path.exists(path):
+                with open(path + ".tmp", "wb") as handle:
+                    handle.write(raw)
+                os.replace(path + ".tmp", path)
+        info = {"file": name, "mime": mime, "bytes": len(raw), "sha256": name.split(".")[0],
+                "original_chars": len(url), "shrunk": sent is not url}
+        info.update(image_size(raw))
+        return info
+
+    def convert_content(self, content: Any) -> Any:
+        if isinstance(content, str) or not isinstance(content, list):
+            return content
+        blocks = []
+        for part in content:
+            if is_image(part) and isinstance(part.get("image_url"), str) and part["image_url"].startswith("data:image/"):
+                try:
+                    blocks.append(dict(self.save_image(part["image_url"]), type="image"))
+                except (ValueError, OSError) as error:
+                    blocks.append({"type": "text", "text": "[图片未能保存：" + str(error) + "]"})
+            elif is_image(part):
+                blocks.append({"type": "image", "url": str(part.get("image_url", ""))[:500]})
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                blocks.append({"type": "text", "text": part["text"]})
+            elif isinstance(part, str):
+                blocks.append({"type": "text", "text": part})
+        return blocks
+
+    def capture(self, body: dict[str, Any], seq: int):
+        """记录本次请求里新出现的用户消息和工具返回。第一次请求带的是已有历史：只取末尾新的用户消息，其余只做登记。"""
+        items = body.get("input")
+        if not isinstance(items, list):
+            return
+        entries: list[tuple[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type", ""))
+            if kind.endswith("_call_output"):
+                entries.append(("tool:" + str(item.get("call_id")), item))
+            elif item.get("role") == "user":
+                entries.append(("user:" + digest(item.get("content")), item))
+            else:
+                entries.append(("other", item))
+        if seq == 1:
+            tail = len(entries)
+            while tail > 0 and entries[tail - 1][0].startswith("user:"):
+                tail -= 1
+            fresh = entries[tail:]
+            known = entries[:tail]
+        else:
+            fresh, known = entries, []
+        with self.connections_lock:
+            for key, _ in known:
+                self.seen_items.add(key)
+            picked = []
+            for key, item in fresh:
+                if key == "other" or key in self.seen_items:
+                    continue
+                self.seen_items.add(key)
+                picked.append((key, item))
+        messages = []
+        for key, item in picked:
+            if key.startswith("tool:"):
+                output = item.get("output")
+                content = self.convert_content(output) if isinstance(output, list) else output
+                messages.append({"role": "tool", "tool_call_id": str(item.get("call_id")),
+                                 "content": content if content is not None else ""})
+            elif key.startswith("user:"):
+                messages.append({"role": "user", "content": self.convert_content(item.get("content"))})
+        if messages or seq == 1:
+            self.report({"type": "provider.items", "seq": seq, "time": now_ms(), "messages": messages,
+                         "prior_items": len(known) if seq == 1 else 0})
+
+    def describe(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """给请求编号，并在系统提示或工具定义首次出现时各记录一次完整内容；其余请求只带哈希。"""
+        with self.connections_lock:
+            self.sequence += 1
+            seq = self.sequence
+        system_prompt = system_prompt_of(body)
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+        context = {"system_prompt_hash": hashlib.sha256(system_prompt.encode()).hexdigest() if system_prompt else None,
+                   "tools_hash": digest(tools) if tools else None, "tool_count": len(tools)}
+        fresh: dict[str, Any] = {}
+        with self.connections_lock:
+            if context["system_prompt_hash"] and ("system", context["system_prompt_hash"]) not in self.seen_context:
+                self.seen_context.add(("system", context["system_prompt_hash"]))
+                fresh.update(system_prompt=system_prompt, system_prompt_hash=context["system_prompt_hash"])
+            if context["tools_hash"] and ("tools", context["tools_hash"]) not in self.seen_context:
+                self.seen_context.add(("tools", context["tools_hash"]))
+                fresh.update(tools=convert_tools(tools), tools_hash=context["tools_hash"])
+        if fresh:
+            self.report({"type": "provider.context", "seq": seq, "time": now_ms(), **fresh})
+        return seq, context
+
+    def stream_response(self, response, output, seq=0, sent_at=None):
         chunks = queue.Queue(maxsize=16)
         stop = threading.Event()
 
@@ -339,6 +568,7 @@ class ResponsesBridge:
         pending = b""
         terminal = False
         last_data = time.monotonic()
+        first_token = None
         try:
             while not self.cancelled.is_set():
                 try:
@@ -362,15 +592,27 @@ class ResponsesBridge:
                     if line.startswith(b"data:"):
                         try:
                             event = json.loads(line[5:].strip())
+                            if first_token is None and str(event.get("type", "")).endswith(".delta"):
+                                first_token = time.monotonic()
                             if event.get("type") in {"response.completed", "response.incomplete", "response.failed", "error"}:
                                 terminal = True
                                 result = event.get("response") if isinstance(event.get("response"), dict) else {}
                                 items = result.get("output") if isinstance(result.get("output"), list) else []
                                 details = result.get("incomplete_details")
-                                self.report({"type": "provider.completed", "event": event.get("type"),
-                                             "status": result.get("status"),
-                                             "incomplete_reason": details.get("reason") if isinstance(details, dict) else None,
-                                             "output_types": [str(item.get("type")) for item in items if isinstance(item, dict)][:50]})
+                                finished = time.monotonic()
+                                report = {"type": "provider.completed", "seq": seq, "time": now_ms(), "event": event.get("type"),
+                                          "status": result.get("status"),
+                                          "incomplete_reason": details.get("reason") if isinstance(details, dict) else None,
+                                          "output_types": [str(item.get("type")) for item in items if isinstance(item, dict)][:50],
+                                          "output": compact_output(items),
+                                          "response_id": result.get("id"), "model": result.get("model"),
+                                          "usage": result.get("usage") if isinstance(result.get("usage"), dict) else None}
+                                if sent_at is not None:
+                                    report["total_ms"] = int((finished - sent_at) * 1000)
+                                    if first_token is not None:
+                                        report["first_token_ms"] = int((first_token - sent_at) * 1000)
+                                        report["stream_ms"] = int((finished - first_token) * 1000)
+                                self.report(report)
                         except (ValueError, AttributeError):
                             pass
                 if len(pending) > 2 * 1024 * 1024:

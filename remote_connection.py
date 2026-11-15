@@ -82,7 +82,7 @@ if not root.is_absolute(): raise ValueError('remote state directory must be abso
 stub=types.ModuleType('remote_connection')
 stub.REMOTE=None
 sys.modules['remote_connection']=stub
-for name in ('delivery','task_groups','run_scheduler','provider_bridge','install_codex','app','remote_files','remote_execution'):
+for name in ('trajectory','delivery','task_groups','run_scheduler','provider_bridge','install_codex','app','remote_files','remote_execution'):
  m=types.ModuleType(name);m.__file__=str(root/(name+'.py'));sys.modules[name]=m
  exec(compile(p[name],m.__file__,'exec'),m.__dict__)
 app=sys.modules['app'];app.ROOT=root;app.LOCAL=root/'.local';app.SETTINGS_PATH=root/'setting.json'
@@ -90,7 +90,7 @@ sys.modules['install_codex'].ROOT=root
 worker=sys.modules['remote_files']
 worker.serve()
 """
-    names = ("delivery", "task_groups", "run_scheduler", "provider_bridge", "install_codex", "app", "remote_files", "remote_execution")
+    names = ("trajectory", "delivery", "task_groups", "run_scheduler", "provider_bridge", "install_codex", "app", "remote_files", "remote_execution")
     package = {name: (Path(__file__).parent / (name + ".py")).read_text(encoding="utf-8") for name in names}
     return "python3 -u -c " + shlex.quote(loader), (json.dumps(package, ensure_ascii=True) + "\n").encode()
 
