@@ -213,13 +213,17 @@ def validate_delivery_path(value):
 
 def validate_token_limits(data):
     defaults = TOKEN_DEFAULTS
-    limits = {"max_output_tokens": (256, 65536), "model_context_window": (32768, 1000000),
+    limits = {"max_output_tokens": (256, None), "model_context_window": (32768, 1000000),
               "model_auto_compact_token_limit": (4096, 1000000)}
     result = {}
     for name, default in defaults.items():
         value = data.get(name, default)
-        if isinstance(value, bool) or not isinstance(value, int) or not limits[name][0] <= value <= limits[name][1]:
-            raise ValueError(name + " 必须是 " + str(limits[name][0]) + " 到 " + str(limits[name][1]) + " 的整数。")
+        minimum, maximum = limits[name]
+        if (isinstance(value, bool) or not isinstance(value, int) or value < minimum
+                or (maximum is not None and value > maximum)):
+            if maximum is None:
+                raise ValueError(name + " 必须是不小于 " + str(minimum) + " 的整数。")
+            raise ValueError(name + " 必须是 " + str(minimum) + " 到 " + str(maximum) + " 的整数。")
         result[name] = value
     if result["model_auto_compact_token_limit"] + result["max_output_tokens"] >= result["model_context_window"] * 0.9:
         raise ValueError("自动总结阈值加输出预算必须低于上下文窗口的 90%，请留出工具与系统消息空间。")

@@ -658,16 +658,52 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(len(MockProvider.requests), 2)
 
     def test_output_budget_and_context_limits_are_validated(self):
-        with self.assertRaises(ValueError):
-            app.validate_token_limits({"max_output_tokens": 0})
+        self.assertEqual(app.validate_token_limits({})["max_output_tokens"], 65536)
+        for value in (0, 255, True, 65537.5, "131072", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                app.validate_token_limits({"max_output_tokens": value})
+        for value in (256, 65536, 65537, 131072, 262144):
+            with self.subTest(value=value):
+                limits = app.validate_token_limits({"max_output_tokens": value, "model_context_window": 1000000})
+                self.assertEqual(limits["max_output_tokens"], value)
         with self.assertRaises(ValueError):
             app.validate_token_limits({"model_auto_compact_token_limit": 380000})
+        with self.assertRaises(ValueError):
+            app.validate_token_limits({"max_output_tokens": 80000})
+        for name in ("model_context_window", "model_auto_compact_token_limit"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                app.validate_token_limits({name: 1000001})
         self.request("/api/settings", {"max_output_tokens": 16384})
         self.assertEqual(json.loads(app.SETTINGS_PATH.read_text())["max_output_tokens"], 16384)
         command = app.codex_command({"model": "test-model", "base_url": self.provider_url, "allow_network": False})
         self.assertIn("model_context_window=400000", command)
         self.assertIn("model_auto_compact_token_limit=280000", command)
         self.assertIn('model_providers.local_gateway.capabilities.remote_compaction="unsupported"', command)
+
+    def test_large_output_budget_is_saved_and_forwarded(self):
+        self.request("/api/settings", {"max_output_tokens": 131072, "model_auto_compact_token_limit": 200000})
+        saved = json.loads(app.SETTINGS_PATH.read_text())
+        self.assertEqual(saved["max_output_tokens"], 131072)
+        bridge = app.ResponsesBridge(self.provider_url, "test-credential", max_output_tokens=saved["max_output_tokens"])
+        try:
+            request = Request(bridge.url + "/responses",
+                              data=json.dumps({"model": "test-model", "input": "test", "max_output_tokens": 65536}).encode(),
+                              headers={"Content-Type": "application/json", "Authorization": "Bearer " + bridge.token})
+            with urlopen(request, timeout=15) as response:
+                self.assertEqual(json.load(response)["status"], "completed")
+            self.assertEqual(MockProvider.requests[-1]["body"]["max_output_tokens"], 131072)
+        finally:
+            bridge.close()
+
+    def test_output_budget_input_has_no_fixed_maximum(self):
+        html = (app.ROOT / "web" / "index.html").read_text()
+        match = re.search(r'<input\b[^>]*\bid="max-output-tokens"[^>]*>', html)
+        if match is None:
+            self.fail("输出预算输入框不存在")
+        field = match.group()
+        self.assertNotRegex(field, r'\bmax=')
+        self.assertIn('min="256"', field)
+        self.assertIn('step="1"', field)
 
     def test_incomplete_probe_does_not_report_success(self):
         app.SETTINGS["model"] = "incomplete-model"
