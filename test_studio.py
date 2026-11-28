@@ -590,6 +590,37 @@ class StudioTests(unittest.TestCase):
         plain = {"input": [{"role": "user", "content": "hi"}]}
         self.assertIs(strip_unsigned_reasoning(plain)[0], plain)
 
+    def test_namespace_tool_groups_are_stripped(self):
+        from provider_bridge import strip_namespace_tools
+        body: dict[str, Any] = {"tools": [
+            {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+            {"type": "namespace", "name": "multi_agent_v1", "tools": [{"type": "function", "name": "spawn_agent"}]},
+            {"type": "function", "name": "get_goal", "parameters": {"type": "object"}}]}
+        result, removed = strip_namespace_tools(body)
+        self.assertEqual(removed, 1)
+        self.assertEqual([tool["name"] for tool in result["tools"]], ["exec_command", "get_goal"])
+        self.assertEqual(len(body["tools"]), 3)
+        plain: dict[str, Any] = {"tools": [{"type": "function", "name": "exec_command"}]}
+        self.assertIs(strip_namespace_tools(plain)[0], plain)
+        no_tools = {"input": "hi"}
+        self.assertIs(strip_namespace_tools(no_tools)[0], no_tools)
+
+    def test_bridge_does_not_forward_namespace_tool_groups(self):
+        bridge = app.ResponsesBridge(self.provider_url, "test-credential")
+        try:
+            request = Request(bridge.url + "/responses",
+                              data=json.dumps({"model": "test-model", "input": "test", "tools": [
+                                  {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+                                  {"type": "namespace", "name": "multi_agent_v1",
+                                   "tools": [{"type": "function", "name": "spawn_agent"}]}]}).encode(),
+                              headers={"Content-Type": "application/json", "Authorization": "Bearer " + bridge.token})
+            with urlopen(request, timeout=15) as response:
+                self.assertEqual(json.load(response)["status"], "completed")
+            forwarded = MockProvider.requests[-1]["body"]["tools"]
+            self.assertEqual([tool["name"] for tool in forwarded], ["exec_command"])
+        finally:
+            bridge.close()
+
     def test_api_key_wrappers_are_cleaned_and_non_ascii_rejected(self):
         self.assertEqual(app.clean_key("“sk-test123”"), "sk-test123")
         self.assertEqual(app.clean_key("\u200b Bearer sk-test123 \u3000\n"), "sk-test123")

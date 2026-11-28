@@ -40,6 +40,16 @@ def strip_unsigned_reasoning(body: dict[str, Any]) -> tuple[dict[str, Any], int]
     return (dict(body, input=kept) if removed else body), removed
 
 
+def strip_namespace_tools(body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """网关不支持 Responses 的 namespace 工具组（如 multi_agent_v1），带上会直接返回 400 upstream_error；转发前去掉整组。"""
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return body, 0
+    kept = [tool for tool in tools if not (isinstance(tool, dict) and tool.get("type") == "namespace")]
+    removed = len(tools) - len(kept)
+    return (dict(body, tools=kept) if removed else body), removed
+
+
 def is_image(part):
     return isinstance(part, dict) and part.get("type") == "input_image"
 
@@ -357,6 +367,7 @@ class ResponsesBridge:
                     bridge.capture(body, seq)
                     image_stats = {"moved_images": 0, "dropped_images": 0, "incoming_bytes": length}
                     body, image_stats["dropped_reasoning"] = strip_unsigned_reasoning(body)
+                    body, image_stats["dropped_namespace_tools"] = strip_namespace_tools(body)
                     if bridge.relocate_images:
                         limit = bridge.max_images() if callable(bridge.max_images) else bridge.max_images
                         body, moved = relocate_tool_images(body, limit)

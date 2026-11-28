@@ -13,10 +13,13 @@ HTTP 服务、不改动网页工作台的任何行为。
 
 启动后先打印工作目录/模型/轨迹路径等信息，按 Enter 进入对话框界面：
     - 顶部"轨迹路径"框、下方"指令"框，鼠标点一下即可聚焦并开始编辑，也可以用 Tab 切换、
-      Enter 编辑/确认、Esc 取消。
-    - 指令框确认后提交一次真实 Codex 运行，agent 回复、执行的命令、报错实时打印在中间的日志
-      区；完整轨迹（与网页端 delivery 导出的 trajectory.jsonl 同一格式）以追加 JSON Lines 写入
-      轨迹文件。多轮指令之间通过 resume_id 延续同一个会话上下文。
+      Enter 开始编辑、Esc 取消（放弃本次未确认的输入；切到另一个框不会丢失，会自动存成
+      草稿，切回来能继续编辑）。
+    - 编辑中再按一次 Enter 确认：轨迹路径框会校验路径并自动跳到指令框；指令框会直接提交
+      一次真实 Codex 运行。指令过长时会在框内自动换行显示，无需手动换行。
+    - 指令提交后，agent 回复、执行的命令、报错实时打印在中间的日志区；完整轨迹（与网页端
+      delivery 导出的 trajectory.jsonl 同一格式）以追加 JSON Lines 写入轨迹文件。多轮指令
+      之间通过 resume_id 延续同一个会话上下文。
     - x 停止当前运行中的任务；q 退出整个程序（会先请求停止任务）。
 
 模型、接口地址、Token 预算等全部读取自 setting.json（与网页工作台共用同一份配置，修改需去网页
@@ -36,8 +39,8 @@ HTTP 服务、不改动网页工作台的任何行为。
 import argparse
 import curses
 import sys
-import textwrap
 import time
+import unicodedata
 from pathlib import Path
 
 import app
@@ -47,7 +50,8 @@ import trajectory
 from delivery import scrub
 
 MIN_WIDTH = 38
-MIN_HEIGHT = 14
+MIN_HEIGHT = 17
+INSTR_CONTENT_ROWS = 4  # 指令框可见行数，过长的单行指令会自动换行显示
 HINT = "鼠标点击/Tab切框 Enter编辑/确认 Esc取消 ↑↓滚动日志 x停止任务 q退出"
 
 
@@ -272,6 +276,63 @@ class Session:
             self.status = "已请求停止…"
 
 
+def char_width(ch):
+    """字符在终端里实际占的列数：中日韩等全角字符占 2 列，其余占 1 列。
+    输入框里直接用 len() 数字符数来定位光标，在纯 ASCII 下没问题，但中文输入时
+    每个字占 2 列，必须按这个口径换算，光标才能真正落在文字末尾。"""
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_width(text):
+    return sum(char_width(ch) for ch in text)
+
+
+def truncate_tail_by_width(text, width):
+    """保留文本末尾在给定终端列宽内能放下的部分（单行横向滚动用），按显示列宽
+    而不是字符数截断，避免从一个全角字符中间切开导致花屏。"""
+    width = max(0, width)
+    if text_width(text) <= width:
+        return text
+    kept = []
+    total = 0
+    for ch in reversed(text):
+        w = char_width(ch)
+        if total + w > width:
+            break
+        kept.append(ch)
+        total += w
+    return "".join(reversed(kept))
+
+
+def wrap_line_by_width(text, width):
+    """把一行文本按终端列宽自动换行（而不是按字符数），正确处理中文等全角字符；
+    空字符串返回 [""] 以保留空行。"""
+    width = max(1, width)
+    if not text:
+        return [""]
+    rows = []
+    current = []
+    current_width = 0
+    for ch in text:
+        w = char_width(ch)
+        if current_width + w > width and current:
+            rows.append("".join(current))
+            current = []
+            current_width = 0
+        current.append(ch)
+        current_width += w
+    rows.append("".join(current))
+    return rows
+
+
+def wrap_buffer(buffer, width):
+    """把可能含有换行符的完整输入内容按终端列宽拆成多行，用于多行指令框显示。"""
+    rows = []
+    for logical_line in buffer.split("\n"):
+        rows.extend(wrap_line_by_width(logical_line, width))
+    return rows
+
+
 def labeled_border(label, width):
     """画输入框的单线上边框，并把标签嵌进横线中间，如 ┌─ 轨迹路径 ────────┐ 。"""
     text = "─ " + label + " "
@@ -286,11 +347,11 @@ def closing_border(width):
 
 
 def box_line(text, width):
-    """画一行框内容；超出宽度时保留末尾部分（通常是正在输入的光标附近）。"""
+    """画一行框内容；超出宽度时保留末尾部分（通常是正在输入的光标附近）。按终端
+    显示列宽截断/补空格，而不是字符数，这样中文等全角字符也能对齐。"""
     inner = max(0, width - 2)
-    if len(text) > inner:
-        text = text[-inner:]
-    return "│" + text.ljust(inner) + "│"
+    text = truncate_tail_by_width(text, inner)
+    return "│" + text + " " * max(0, inner - text_width(text)) + "│"
 
 
 def outer_top(title, width):
@@ -324,6 +385,8 @@ def classify_key(key):
             return "backspace", key
         if code == 9:
             return "tab", key
+        if code == 4:
+            return "submit", key
         return "char", key
     if key == getattr(curses, "KEY_MOUSE", -1000):
         return "mouse", None
@@ -366,7 +429,7 @@ def handle_key(session, key):
         session.toggle_focus()
         return True
     if session.editing:
-        if name == "enter":
+        if name in ("enter", "submit"):
             session.confirm_edit()
         elif name == "escape":
             session.cancel_edit()
@@ -449,32 +512,39 @@ def draw_session(stdscr, session, y, x, h, w, colors, hits):
         shown = session.buffer
     else:
         shown = str(session.trajectory_path) if session.trajectory_path else "(点击或 Enter 设置)"
+    truncated = truncate_tail_by_width(shown, max(0, inner_w - 2))
     safe_addnstr(stdscr, y + 2, inner_x, box_line(shown, inner_w), inner_w, traj_attr)
     safe_addnstr(stdscr, y + 3, inner_x, closing_border(inner_w), inner_w, traj_attr)
     hits.append(("trajectory", y + 1, inner_x, 3, inner_w))
     if traj_focus and session.editing:
-        cursor = (y + 2, inner_x + 1 + min(len(shown), max(0, inner_w - 2)))
+        cursor = (y + 2, inner_x + 1 + text_width(truncated))
 
     instr_focus = session.focus == "instruction"
     instr_attr = colors["box_focus"] if instr_focus else colors["box"]
-    instr_top_y = y + h - 5
+    instr_top_y = y + h - INSTR_CONTENT_ROWS - 4
     safe_addnstr(stdscr, instr_top_y, inner_x, labeled_border("指令", inner_w), inner_w, instr_attr)
     if instr_focus and session.editing:
-        shown = session.buffer
+        rows = wrap_buffer(session.buffer, max(1, inner_w - 2))
     else:
-        shown = "(点击或 Enter 输入指令)"
-    safe_addnstr(stdscr, instr_top_y + 1, inner_x, box_line(shown, inner_w), inner_w, instr_attr)
-    safe_addnstr(stdscr, instr_top_y + 2, inner_x, closing_border(inner_w), inner_w, instr_attr)
-    safe_addnstr(stdscr, instr_top_y + 3, inner_x, session.status, inner_w)
-    hits.append(("instruction", instr_top_y, inner_x, 3, inner_w))
+        rows = ["(点击或 Enter 输入指令，过长会自动换行显示，Enter 提交)"]
+    visible = rows[-INSTR_CONTENT_ROWS:]
+    pad_rows = INSTR_CONTENT_ROWS - len(visible)
+    for i in range(INSTR_CONTENT_ROWS):
+        content = "" if i < pad_rows else visible[i - pad_rows]
+        safe_addnstr(stdscr, instr_top_y + 1 + i, inner_x, box_line(content, inner_w), inner_w, instr_attr)
+    border_y = instr_top_y + INSTR_CONTENT_ROWS + 1
+    status_y = instr_top_y + INSTR_CONTENT_ROWS + 2
+    safe_addnstr(stdscr, border_y, inner_x, closing_border(inner_w), inner_w, instr_attr)
+    safe_addnstr(stdscr, status_y, inner_x, session.status, inner_w)
+    hits.append(("instruction", instr_top_y, inner_x, INSTR_CONTENT_ROWS + 2, inner_w))
     if instr_focus and session.editing:
-        cursor = (instr_top_y + 1, inner_x + 1 + min(len(shown), max(0, inner_w - 2)))
+        cursor = (instr_top_y + INSTR_CONTENT_ROWS, inner_x + 1 + text_width(visible[-1]))
 
     log_top = y + 4
     log_rows = max(0, instr_top_y - 1 - log_top)
     lines = []
     for raw_line in session.log:
-        lines.extend(textwrap.wrap(raw_line, max(1, inner_w)) if raw_line else [""])
+        lines.extend(wrap_line_by_width(raw_line, inner_w))
     total = len(lines)
     session.scroll = max(0, min(session.scroll, max(0, total - log_rows)))
     start = max(0, total - log_rows - session.scroll)
