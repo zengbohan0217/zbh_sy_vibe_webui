@@ -1,4 +1,5 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import curses
 import json
 import os
 import re
@@ -8,12 +9,14 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import app
+import codex_cli
 from delivery import ExportBlocked, redact, save_delivery
 
 TEST_ROOT = app.ROOT / ".local-test"
@@ -1722,6 +1725,258 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tok
         self.assertEqual(result["job"]["status"], "completed", str(result["job"].get("error")))
         self.assertTrue(any(event.get("item", {}).get("type") == "agent_message" for event in result["events"]))
         self.assertTrue((destination / "agent_runs" / job["id"] / "response.json").is_file())
+
+
+class CodexCliTests(unittest.TestCase):
+    def test_validate_trajectory_path_rejects_empty_relative_and_directory(self):
+        self.assertEqual(codex_cli.validate_trajectory_path("   ")[1], "路径不能为空")
+        self.assertEqual(codex_cli.validate_trajectory_path("relative/x.jsonl")[1], "请输入绝对路径")
+        self.assertEqual(codex_cli.validate_trajectory_path(str(TEST_ROOT))[1],
+                          "该路径是目录，请指定具体文件名（如 trajectory.jsonl）")
+
+    def test_validate_trajectory_path_accepts_absolute_file_and_creates_parent(self):
+        target = TEST_ROOT / "cli-traj" / "sub" / "trajectory.jsonl"
+        path, error = codex_cli.validate_trajectory_path(str(target))
+        self.assertIsNone(error)
+        self.assertEqual(path, target)
+        self.assertTrue(target.parent.is_dir())
+
+    def test_default_trajectory_path_is_timestamped_under_local_dir(self):
+        path = codex_cli.default_trajectory_path()
+        self.assertEqual(path.parent, app.LOCAL / "cli-trajectories")
+        self.assertTrue(path.name.endswith(".jsonl"))
+        self.assertNotEqual(path.name, "trajectory.jsonl")
+
+    def test_build_job_data_disables_auto_continue_and_network(self):
+        data = codex_cli.build_job_data("do something", "/tmp/ws")
+        self.assertEqual(data["prompt"], "do something")
+        self.assertEqual(data["workspace"], "/tmp/ws")
+        self.assertEqual(data["max_auto_continues"], 0)
+        self.assertFalse(data["allow_network"])
+        self.assertNotIn("resume_id", data)
+
+    def test_build_job_data_includes_resume_id_when_present(self):
+        data = codex_cli.build_job_data("continue", "/tmp/ws", resume_id="thread-1")
+        self.assertEqual(data["resume_id"], "thread-1")
+
+    def test_format_event_covers_agent_message_command_and_error(self):
+        self.assertEqual(codex_cli.format_event(
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}), ["hi"])
+        self.assertEqual(codex_cli.format_event(
+            {"type": "item.completed", "item": {"type": "command_execution", "command": "ls"}}), ["$ ls"])
+        self.assertEqual(codex_cli.format_event({"type": "error", "error": {"message": "boom"}}),
+                          ["[错误] boom"])
+        self.assertEqual(codex_cli.format_event({"type": "unknown"}), [])
+
+    def test_submit_turn_returns_error_message_on_failure(self):
+        with patch.object(app, "start_job", side_effect=ValueError("请先保存 API Key 并选择模型。")):
+            job_id, error = codex_cli.submit_turn("do something", "/tmp/ws", None)
+        self.assertIsNone(job_id)
+        self.assertEqual(error, "请先保存 API Key 并选择模型。")
+
+    def test_submit_turn_returns_job_id_on_success(self):
+        with patch.object(app, "start_job", return_value={"id": "job-123"}) as mock_start:
+            job_id, error = codex_cli.submit_turn("do something", "/tmp/ws", "thread-1")
+        self.assertEqual(job_id, "job-123")
+        self.assertIsNone(error)
+        self.assertEqual(mock_start.call_args[0][0]["resume_id"], "thread-1")
+
+    def test_ensure_codex_installed_skips_install_when_already_present(self):
+        from unittest.mock import MagicMock
+        logs = []
+        fake_codex = MagicMock()
+        fake_codex.is_file.return_value = True
+        with patch.object(codex_cli.remote_execution, "refresh_codex") as mock_refresh, \
+             patch.object(app, "CODEX", fake_codex), \
+             patch.object(codex_cli.install_codex, "install") as mock_install:
+            codex_cli.ensure_codex_installed(logs.append)
+        mock_refresh.assert_called_once()
+        mock_install.assert_not_called()
+        self.assertEqual(logs, [])
+
+    def test_ensure_codex_installed_downloads_when_missing_and_logs_success(self):
+        from unittest.mock import MagicMock
+        logs = []
+        fake_codex = MagicMock()
+        fake_codex.is_file.side_effect = [False, True]
+        with patch.object(codex_cli.remote_execution, "refresh_codex") as mock_refresh, \
+             patch.object(app, "CODEX", fake_codex), \
+             patch.object(codex_cli.install_codex, "install") as mock_install:
+            codex_cli.ensure_codex_installed(logs.append)
+        self.assertEqual(mock_refresh.call_count, 2)
+        mock_install.assert_called_once_with(logs.append)
+        self.assertTrue(any("自动下载安装" in line for line in logs))
+        self.assertTrue(any("安装完成" in line for line in logs))
+
+    def test_ensure_codex_installed_reports_download_failure_without_raising(self):
+        from unittest.mock import MagicMock
+        logs = []
+        fake_codex = MagicMock()
+        fake_codex.is_file.return_value = False
+        with patch.object(codex_cli.remote_execution, "refresh_codex"), \
+             patch.object(app, "CODEX", fake_codex), \
+             patch.object(codex_cli.install_codex, "install",
+                           side_effect=SystemExit("无法访问 npm 官方源")):
+            codex_cli.ensure_codex_installed(logs.append)
+        self.assertTrue(any("自动安装失败" in line and "无法访问 npm 官方源" in line for line in logs))
+        self.assertTrue(any("手动运行 python3 install_codex.py" in line for line in logs))
+
+    def test_ensure_codex_installed_reports_missing_binary_after_install_runs(self):
+        from unittest.mock import MagicMock
+        logs = []
+        fake_codex = MagicMock()
+        fake_codex.is_file.return_value = False
+        with patch.object(codex_cli.remote_execution, "refresh_codex"), \
+             patch.object(app, "CODEX", fake_codex), \
+             patch.object(codex_cli.install_codex, "install") as mock_install:
+            codex_cli.ensure_codex_installed(logs.append)
+        mock_install.assert_called_once()
+        self.assertTrue(any("自动安装异常" in line for line in logs))
+
+    def test_classify_key_recognizes_control_special_and_mouse_keys(self):
+        self.assertEqual(codex_cli.classify_key("\n"), ("enter", "\n"))
+        self.assertEqual(codex_cli.classify_key("\x1b"), ("escape", "\x1b"))
+        self.assertEqual(codex_cli.classify_key("\x7f"), ("backspace", "\x7f"))
+        self.assertEqual(codex_cli.classify_key("a"), ("char", "a"))
+        self.assertEqual(codex_cli.classify_key(curses.KEY_UP), ("up", None))
+        self.assertEqual(codex_cli.classify_key(curses.KEY_MOUSE), ("mouse", None))
+
+    def test_box_drawing_helpers_respect_width(self):
+        top = codex_cli.labeled_border("轨迹路径", 20)
+        self.assertTrue(top.startswith("┌"))
+        self.assertTrue(top.endswith("┐"))
+        self.assertEqual(len(top), 20)
+        bottom = codex_cli.closing_border(20)
+        self.assertEqual(bottom, "└" + "─" * 18 + "┘")
+        line = codex_cli.box_line("hello", 10)
+        self.assertEqual(len(line), 10)
+        self.assertTrue(line.startswith("│") and line.endswith("│"))
+        truncated = codex_cli.box_line("0123456789", 6)
+        self.assertEqual(truncated, "│6789│")
+
+    def test_outer_frame_helpers_respect_width(self):
+        top = codex_cli.outer_top("Codex 会话", 24)
+        self.assertTrue(top.startswith("╔"))
+        self.assertTrue(top.endswith("╗"))
+        self.assertEqual(len(top), 24)
+        self.assertIn("Codex 会话", top)
+        bottom = codex_cli.outer_bottom(24)
+        self.assertEqual(bottom, "╚" + "═" * 22 + "╝")
+        side = codex_cli.outer_side(10)
+        self.assertEqual(side, "║" + " " * 8 + "║")
+
+    def test_session_focus_and_edit_lifecycle(self):
+        session = codex_cli.Session("/tmp/does-not-matter", None, "test-key")
+        self.assertEqual(session.focus, "trajectory")
+        session.toggle_focus()
+        self.assertEqual(session.focus, "instruction")
+        session.start_edit()
+        self.assertTrue(session.editing)
+        session.buffer = "hello"
+        session.cancel_edit()
+        self.assertFalse(session.editing)
+        self.assertEqual(session.buffer, "")
+
+    def test_session_confirm_edit_blocks_missing_trajectory_and_empty_prompt(self):
+        session = codex_cli.Session("/tmp/does-not-matter", None, "test-key")
+        session.focus = "instruction"
+        session.start_edit()
+        session.buffer = "   "
+        session.confirm_edit()
+        self.assertEqual(session.status, "指令不能为空")
+        self.assertTrue(session.editing)
+        session.buffer = "do something"
+        session.confirm_edit()
+        self.assertIn("请先设置轨迹保存路径", session.status)
+        self.assertFalse(session.busy)
+
+    def test_session_confirm_edit_on_trajectory_box_validates_and_advances_focus(self):
+        session = codex_cli.Session("/tmp/does-not-matter", None, "test-key")
+        session.start_edit()
+        session.buffer = "relative/path.jsonl"
+        session.confirm_edit()
+        self.assertEqual(session.status, "请输入绝对路径")
+        self.assertTrue(session.editing)
+        target = TEST_ROOT / "cli-session" / "trajectory.jsonl"
+        session.buffer = str(target)
+        session.confirm_edit()
+        self.assertEqual(session.trajectory_path, target)
+        self.assertFalse(session.editing)
+        self.assertEqual(session.focus, "instruction")
+
+    def test_session_confirm_edit_submits_job_and_poll_appends_events(self):
+        target = TEST_ROOT / "cli-session-run" / "trajectory.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        session = codex_cli.Session("/tmp/does-not-matter", target, "test-key")
+        job_id = "cli-session-job-" + str(uuid.uuid4())
+        with patch.object(app, "start_job", return_value={"id": job_id}):
+            session.focus = "instruction"
+            session.start_edit()
+            session.buffer = "do something"
+            session.confirm_edit()
+        self.assertTrue(session.busy)
+        self.assertEqual(session.job_id, job_id)
+
+        job = {"events": [{"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}],
+               "finished_at": time.time(), "status": "completed", "id": job_id, "thread_id": "thread-xyz"}
+        with app.LOCK:
+            app.JOBS[job_id] = job
+        try:
+            with patch("codex_cli.append_trajectory") as mock_append:
+                session.poll()
+            mock_append.assert_called_once()
+        finally:
+            with app.LOCK:
+                app.JOBS.pop(job_id, None)
+        self.assertFalse(session.busy)
+        self.assertIsNone(session.job_id)
+        self.assertEqual(session.resume_id, "thread-xyz")
+        self.assertIn("hi", session.log)
+
+    def test_handle_key_tab_and_enter_toggle_edit_mode(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        self.assertEqual(session.focus, "trajectory")
+        codex_cli.handle_key(session, "\t")
+        self.assertEqual(session.focus, "instruction")
+        codex_cli.handle_key(session, "\n")
+        self.assertTrue(session.editing)
+        codex_cli.handle_key(session, "a")
+        self.assertEqual(session.buffer, "a")
+        codex_cli.handle_key(session, "\x1b")
+        self.assertFalse(session.editing)
+        self.assertEqual(session.buffer, "")
+
+    def test_handle_key_q_quits_and_stops_session(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        result = codex_cli.handle_key(session, "q")
+        self.assertFalse(result)
+
+    def test_handle_mouse_click_focuses_and_starts_edit_on_hit(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        hits = [("trajectory", 1, 2, 3, 20), ("instruction", 7, 2, 3, 20)]
+        clicked = codex_cli.handle_mouse_click(session, hits, 8, 5)
+        self.assertTrue(clicked)
+        self.assertEqual(session.focus, "instruction")
+        self.assertTrue(session.editing)
+
+    def test_handle_mouse_click_switches_box_without_losing_buffer_of_same_box(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        hits = [("trajectory", 1, 2, 3, 20), ("instruction", 7, 2, 3, 20)]
+        codex_cli.handle_mouse_click(session, hits, 2, 5)
+        session.buffer = "/tmp/half-typed"
+        clicked = codex_cli.handle_mouse_click(session, hits, 2, 5)
+        self.assertTrue(clicked)
+        self.assertEqual(session.buffer, "/tmp/half-typed")
+        clicked = codex_cli.handle_mouse_click(session, hits, 8, 5)
+        self.assertTrue(clicked)
+        self.assertEqual(session.focus, "instruction")
+        self.assertEqual(session.buffer, "")
+
+    def test_handle_mouse_click_misses_returns_false(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        hits = [("trajectory", 1, 2, 3, 20)]
+        self.assertFalse(codex_cli.handle_mouse_click(session, hits, 50, 50))
+
 
 
 if __name__ == "__main__":
