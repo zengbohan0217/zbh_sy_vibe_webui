@@ -1972,6 +1972,44 @@ class CodexCliTests(unittest.TestCase):
         self.assertEqual(session.focus, "instruction")
         self.assertEqual(session.buffer, "")
 
+    def test_switching_box_mid_edit_keeps_unsaved_text_as_draft_and_restores_it(self):
+        """回归测试：之前点轨迹路径框输入一半后点指令框，未确认的输入会被直接丢弃；
+        现在切走要保留草稿，切回来要能恢复，只有 Esc 才是真正放弃。"""
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        hits = [("trajectory", 1, 2, 3, 20), ("instruction", 7, 2, 3, 20)]
+        codex_cli.handle_mouse_click(session, hits, 2, 5)
+        session.buffer = "/tmp/half-typed/trajectory.jsonl"
+        codex_cli.handle_mouse_click(session, hits, 8, 5)
+        self.assertEqual(session.focus, "instruction")
+        self.assertEqual(session.buffer, "")
+        codex_cli.handle_mouse_click(session, hits, 2, 5)
+        self.assertEqual(session.focus, "trajectory")
+        self.assertTrue(session.editing)
+        self.assertEqual(session.buffer, "/tmp/half-typed/trajectory.jsonl")
+
+    def test_tab_mid_edit_keeps_unsaved_text_as_draft_and_restores_it(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        session.start_edit()
+        session.buffer = "/tmp/half-typed/trajectory.jsonl"
+        codex_cli.handle_key(session, "\t")
+        self.assertEqual(session.focus, "instruction")
+        self.assertFalse(session.editing)
+        self.assertEqual(session.buffer, "")
+        codex_cli.handle_key(session, "\t")
+        self.assertEqual(session.focus, "trajectory")
+        self.assertEqual(session.drafts["trajectory"], "/tmp/half-typed/trajectory.jsonl")
+        session.start_edit()
+        self.assertEqual(session.buffer, "/tmp/half-typed/trajectory.jsonl")
+
+    def test_escape_still_fully_discards_draft(self):
+        session = codex_cli.Session("/tmp/x", None, "test-key")
+        session.start_edit()
+        session.buffer = "/tmp/half-typed/trajectory.jsonl"
+        codex_cli.handle_key(session, "\x1b")
+        self.assertFalse(session.editing)
+        self.assertEqual(session.buffer, "")
+        self.assertEqual(session.drafts["trajectory"], "")
+
     def test_handle_mouse_click_misses_returns_false(self):
         session = codex_cli.Session("/tmp/x", None, "test-key")
         hits = [("trajectory", 1, 2, 3, 20)]

@@ -163,6 +163,7 @@ class Session:
         self.focus = "trajectory"
         self.editing = False
         self.buffer = ""
+        self.drafts = {"trajectory": "", "instruction": ""}
         self.log = []
         self.scroll = 0
         self.status = ""
@@ -172,16 +173,27 @@ class Session:
         self.printed = 0
 
     def toggle_focus(self):
+        if self.editing:
+            self.pause_edit()
         self.focus = "instruction" if self.focus == "trajectory" else "trajectory"
 
     def start_edit(self):
         self.editing = True
         if self.focus == "trajectory":
-            self.buffer = str(self.trajectory_path) if self.trajectory_path else ""
+            self.buffer = self.drafts["trajectory"] or (
+                str(self.trajectory_path) if self.trajectory_path else "")
         else:
-            self.buffer = ""
+            self.buffer = self.drafts["instruction"]
+
+    def pause_edit(self):
+        """切到另一个框时把当前还没确认的输入存成草稿，不丢弃；回到这个框会自动恢复。
+        真正放弃输入要靠 Esc（见 cancel_edit）。"""
+        self.drafts[self.focus] = self.buffer
+        self.editing = False
+        self.buffer = ""
 
     def cancel_edit(self):
+        self.drafts[self.focus] = ""
         self.editing = False
         self.buffer = ""
 
@@ -192,6 +204,7 @@ class Session:
                 self.status = error
                 return
             self.trajectory_path = path
+            self.drafts["trajectory"] = ""
             self.status = ""
             self.editing = False
             self.buffer = ""
@@ -215,6 +228,7 @@ class Session:
         self.busy = True
         self.status = "运行中…"
         self.log.append("> " + prompt)
+        self.drafts["instruction"] = ""
         self.editing = False
         self.buffer = ""
 
@@ -338,7 +352,7 @@ def handle_mouse_click(session, hits, my, mx):
             if session.editing and session.focus == box_name:
                 return True
             if session.editing:
-                session.cancel_edit()
+                session.pause_edit()
             session.focus = box_name
             session.start_edit()
             return True
@@ -348,6 +362,9 @@ def handle_mouse_click(session, hits, my, mx):
 def handle_key(session, key):
     """处理一次按键；返回 False 表示请求退出（已先停止任务），否则返回 True。"""
     name, char = classify_key(key)
+    if name == "tab":
+        session.toggle_focus()
+        return True
     if session.editing:
         if name == "enter":
             session.confirm_edit()
@@ -358,9 +375,7 @@ def handle_key(session, key):
         elif name == "char":
             session.buffer += char
         return True
-    if name == "tab":
-        session.toggle_focus()
-    elif name == "enter":
+    if name == "enter":
         session.start_edit()
     elif name == "up":
         session.scroll += 1
